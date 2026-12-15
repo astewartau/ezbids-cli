@@ -35,12 +35,12 @@ SEARCH_TERMS: dict[str, dict[str, list[str]]] = {
             "flair", "t2spacedafl", "t2_space_da_fl", "t2space_da_fl",
             "t2space_dafl", "t2_space_dafl", "dark_fluid",
         ],
-        "T2starw": ["t2starw", "t2star_w", "t2star", "qsm", "swi"],
+        "T2starw": ["t2starw", "t2star_w", "t2star", "qsm"],
         "PDw": ["pdw", "pd_w", "proton_density"],
         "inplaneT1": ["inplanet1", "inplane_t1"],
         "inplaneT2": ["inplanet2", "inplane_t2"],
         "angio": ["angio", "tof", "mra"],
-        "MEGRE": ["megre", "multi_echo_gre"],
+        "MEGRE": ["megre", "multi_echo_gre", "aspire"],
         "MESE": ["mese", "multi_echo_se"],
         "UNIT1": ["uni", "unit1"],
         "MP2RAGE": ["mp2rage"],
@@ -75,6 +75,22 @@ SEARCH_TERMS: dict[str, dict[str, list[str]]] = {
         "magnitude2": ["magnitude2", "mag2", "mag_2", "_e2"],
         "magnitude": ["magnitude", "mag"],
         "fieldmap": ["fieldmap", "field_map", "grefieldmap", "gre_field_map"],
+    },
+    "perf": {
+        "asl": [
+            "asl", "pasl", "pcasl", "casl", "arterial_spin", "perfusion",
+            "cbf", "asl3d", "asl_3d", "pseudo_continuous", "pulsed_asl",
+        ],
+        "m0scan": ["m0scan", "m0_scan", "m0ref", "m0_ref", "m0_image", "m0calibration"],
+    },
+    "pet": {
+        "pet": [
+            "pet", "fdg", "18f", "11c", "15o", "13n", "suv", "tracer",
+            "radiotracer", "static_pet", "dynamic_pet",
+        ],
+    },
+    "meg": {
+        "meg": ["meg", "magnetoencephalography", "meg_raw", "meg_data"],
     },
 }
 
@@ -120,6 +136,29 @@ def identify_anat(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
     # Must be 3D
     if acq.ndim != 3:
         return None, None
+
+    # Special handling for SWI data - route to MEGRE or T2starw based on echo count
+    # SWI has multi-echo GRE with magnitude and phase, similar to fieldmaps
+    swi_terms = ["swi", "susceptibility"]
+    is_swi = any(term in desc or term in proto for term in swi_terms)
+    if is_swi:
+        # Check if this is multi-echo data:
+        # 1. EchoNumber is present (echo 2+ files have this)
+        # 2. EchoTrainLength > 1 indicates multi-echo acquisition
+        # 3. Filename contains _e2 pattern (dcm2niix multi-echo naming)
+        echo_train_length = acq.sidecar.get("EchoTrainLength", 1)
+        has_multi_echo_filename = "_e2" in str(acq.json_path).lower()
+        is_multi_echo = (
+            acq.echo_number is not None or
+            echo_train_length > 1 or
+            has_multi_echo_filename
+        )
+        if is_multi_echo:
+            # Multi-echo SWI → MEGRE with echo-N entity
+            return "anat", "MEGRE"
+        else:
+            # Single-echo or combined SWI → T2starw
+            return "anat", "T2starw"
 
     # Check for specific suffixes in order of specificity
     suffix_order = [
@@ -172,7 +211,8 @@ def identify_func(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
     proto = _normalize_description(acq.protocol_name)
 
     # Check for exclusion patterns in ImageType
-    excluded_types = ["DERIVED", "PERFUSION", "DIFFUSION", "ASL", "UNI"]
+    # Note: PERFUSION and ASL are handled by identify_perf(), not excluded here
+    excluded_types = ["DERIVED", "DIFFUSION", "UNI"]
     if any(x in acq.image_type for x in excluded_types):
         return None, None
 
@@ -219,12 +259,43 @@ def identify_dwi(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+def _is_swi_or_t2star(acq: Acquisition) -> bool:
+    """
+    Check if acquisition is SWI or T2* weighted imaging.
+
+    SWI data often has multiple echoes and phase information, similar to
+    GRE fieldmaps. This function identifies SWI/T2star data so it can be
+    routed to anatomical identification instead of fieldmap.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to check
+
+    Returns
+    -------
+    bool
+        True if acquisition appears to be SWI/T2star imaging
+    """
+    desc = _normalize_description(acq.series_description)
+    proto = _normalize_description(acq.protocol_name)
+
+    # Check for SWI/T2star-specific terms
+    swi_terms = ["swi", "t2star", "t2_star", "qsm", "susceptibility"]
+    return any(term in desc or term in proto for term in swi_terms)
+
+
 def identify_fmap(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
     """Identify fieldmap datatype and suffix."""
     desc = _normalize_description(acq.series_description)
     proto = _normalize_description(acq.protocol_name)
     json_path = str(acq.json_path).lower()
     manufacturer = acq.sidecar.get("Manufacturer", "").upper()
+
+    # Skip SWI/T2star data - it has multi-echo and phase like fieldmaps
+    # but should be identified as anat/MEGRE or anat/T2starw instead
+    if _is_swi_or_t2star(acq):
+        return None, None
 
     # Check for EPI fieldmaps (spin echo, PEPOLAR)
     if _check_search_terms(desc, SEARCH_TERMS["fmap"]["epi"]) or \
@@ -234,11 +305,13 @@ def identify_fmap(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
             if manufacturer != "GE":
                 return "fmap", "epi"
 
-    # Check for GRE fieldmaps
-    is_gre_fmap = _check_search_terms(desc, ["fieldmap", "gre"]) or \
-                  _check_search_terms(proto, ["fieldmap", "gre"])
+    # Check for GRE fieldmaps - must be explicitly labeled
+    # Don't assume multi-echo data is fieldmap just because it has echo numbers
+    is_gre_fmap = _check_search_terms(desc, ["fieldmap", "field_map", "gre_field"]) or \
+                  _check_search_terms(proto, ["fieldmap", "field_map", "gre_field"])
 
-    if is_gre_fmap or acq.echo_number is not None:
+    # Only treat as fieldmap if explicitly labeled as such
+    if is_gre_fmap:
         # Check echo number for multi-echo GRE fieldmaps
         if acq.echo_number == 1:
             if "_e1_ph" in json_path or "phase" in desc:
@@ -251,6 +324,12 @@ def identify_fmap(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
                 return "fmap", "phasediff"
             else:
                 return "fmap", "magnitude2"
+        elif acq.echo_number is None:
+            # Single echo or combined fieldmap
+            if "phase" in desc or "_ph" in json_path:
+                return "fmap", "fieldmap"
+            else:
+                return "fmap", "magnitude"
 
     # GE-specific fieldmaps
     if manufacturer == "GE" and is_gre_fmap:
@@ -258,6 +337,125 @@ def identify_fmap(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
             return "fmap", "fieldmap"
         else:
             return "fmap", "magnitude"
+
+    return None, None
+
+
+def identify_perf(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
+    """
+    Identify perfusion/ASL datatype and suffix.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to identify
+
+    Returns
+    -------
+    tuple[str, str] or tuple[None, None]
+        (datatype, suffix) if identified, else (None, None)
+    """
+    desc = _normalize_description(acq.series_description)
+    proto = _normalize_description(acq.protocol_name)
+
+    # Check ImageType for ASL/PERFUSION indicators
+    has_asl_imagetype = any(x in acq.image_type for x in ["ASL", "PERFUSION"])
+
+    # Check for ArterialSpinLabelingType in sidecar metadata
+    asl_type = acq.sidecar.get("ArterialSpinLabelingType", "")
+
+    # Check for ASL keywords in description/protocol
+    is_asl = _check_search_terms(desc, SEARCH_TERMS["perf"]["asl"]) or \
+             _check_search_terms(proto, SEARCH_TERMS["perf"]["asl"])
+
+    # Check for M0 scan keywords
+    is_m0 = _check_search_terms(desc, SEARCH_TERMS["perf"]["m0scan"]) or \
+            _check_search_terms(proto, SEARCH_TERMS["perf"]["m0scan"])
+
+    # Identify as perfusion if any ASL indicator is present
+    if has_asl_imagetype or asl_type or is_asl:
+        # M0 calibration scans are typically 3D single volume
+        if is_m0 or (acq.ndim == 3 and "m0" in desc):
+            return "perf", "m0scan"
+
+        # Main ASL data
+        return "perf", "asl"
+
+    return None, None
+
+
+def identify_pet(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
+    """
+    Identify PET datatype and suffix.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to identify
+
+    Returns
+    -------
+    tuple[str, str] or tuple[None, None]
+        (datatype, suffix) if identified, else (None, None)
+    """
+    desc = _normalize_description(acq.series_description)
+    proto = _normalize_description(acq.protocol_name)
+
+    # Primary check: DICOM Modality tag for PET
+    if acq.modality == "PT":
+        return "pet", "pet"
+
+    # Secondary: Check for PET-specific metadata
+    tracer_name = acq.sidecar.get("TracerName", "")
+    radiopharm = acq.sidecar.get("Radiopharmaceutical", "")
+
+    if tracer_name or radiopharm:
+        return "pet", "pet"
+
+    # Tertiary: Check search terms in description
+    if _check_search_terms(desc, SEARCH_TERMS["pet"]["pet"]) or \
+       _check_search_terms(proto, SEARCH_TERMS["pet"]["pet"]):
+        # Avoid false positives - PET terms might appear in other contexts
+        # Require additional evidence
+        if "pet" in desc or "pet" in proto or acq.modality == "PT":
+            return "pet", "pet"
+
+    return None, None
+
+
+def identify_meg(acq: Acquisition) -> tuple[Optional[str], Optional[str]]:
+    """
+    Identify MEG datatype and suffix.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to identify
+
+    Returns
+    -------
+    tuple[str, str] or tuple[None, None]
+        (datatype, suffix) if identified, else (None, None)
+    """
+    # Check for MEG modality in sidecar (set during MEG file discovery)
+    if acq.modality == "MEG":
+        return "meg", "meg"
+
+    # Check file extension for MEG formats
+    meg_extensions = [".fif", ".ds", ".sqd", ".con", ".raw", ".ave",
+                      ".mrk", ".kdf", ".mhd", ".trg", ".chn", ".dat"]
+
+    file_path = str(acq.nifti_path).lower()
+    if any(file_path.endswith(ext) for ext in meg_extensions):
+        return "meg", "meg"
+
+    # Check search terms
+    desc = _normalize_description(acq.series_description)
+    proto = _normalize_description(acq.protocol_name)
+
+    if _check_search_terms(desc, SEARCH_TERMS["meg"]["meg"]) or \
+       _check_search_terms(proto, SEARCH_TERMS["meg"]["meg"]):
+        return "meg", "meg"
 
     return None, None
 
@@ -288,11 +486,22 @@ def identify_acquisition(acq: Acquisition) -> Acquisition:
     datatype, suffix = None, None
 
     # Order matters - more specific checks first
+    # PET and MEG check modality tag first, so they go early
+    if datatype is None:
+        datatype, suffix = identify_pet(acq)
+
+    if datatype is None:
+        datatype, suffix = identify_meg(acq)
+
     if datatype is None:
         datatype, suffix = identify_dwi(acq)
 
     if datatype is None:
         datatype, suffix = identify_fmap(acq)
+
+    # Perfusion/ASL before func since func used to exclude ASL
+    if datatype is None:
+        datatype, suffix = identify_perf(acq)
 
     if datatype is None:
         datatype, suffix = identify_func(acq)

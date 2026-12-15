@@ -249,6 +249,58 @@ def extract_part_entity(acq: Acquisition) -> Optional[str]:
     return None
 
 
+def extract_coil_entity(acq: Acquisition) -> Optional[str]:
+    """
+    Extract coil entity for multi-coil (uncombined) data.
+
+    Only returns a coil number if dcm2niix identified this as uncombined data
+    by adding a _cXX suffix to the filename.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to extract coil from
+
+    Returns
+    -------
+    str or None
+        Coil number (zero-padded) or None if combined/single-coil
+    """
+    # dcm2niix adds _cXX suffix when it detects uncombined coil data
+    # e.g., _cH1, _cH31, _cC3 for individual coil elements
+    # If there's no _c suffix, dcm2niix considers it combined data
+    path = str(acq.json_path)
+
+    # Look for dcm2niix coil suffix pattern: _c followed by coil name
+    # Examples: _cH1, _cH31, _cC3, _cL01
+    match = re.search(r"_c([A-Za-z]+)(\d+)", path)
+    if match:
+        coil_num = match.group(2)
+        return coil_num.zfill(2)
+
+    return None
+
+
+def is_uncombined_coil_data(acq: Acquisition) -> bool:
+    """
+    Check if acquisition is uncombined (per-coil) data.
+
+    Relies on dcm2niix's detection - if it added a _cXX suffix,
+    it's uncombined data.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to check
+
+    Returns
+    -------
+    bool
+        True if this is uncombined per-coil data
+    """
+    return extract_coil_entity(acq) is not None
+
+
 def extract_reconstruction_entity(acq: Acquisition) -> Optional[str]:
     """
     Extract reconstruction entity.
@@ -263,13 +315,28 @@ def extract_reconstruction_entity(acq: Acquisition) -> Optional[str]:
     str or None
         Reconstruction label or None
     """
+    # Check ImageType for NORM (Siemens intensity normalization)
+    # This is scanner-applied post-processing, common with T1w/FLAIR
+    image_type = [x.upper() for x in acq.image_type]
+    if "NORM" in image_type:
+        return "norm"
+
     desc = acq.series_description.lower()
     proto = acq.protocol_name.lower()
+
+    # Check sidecar for ReconstructionMethod (common in PET)
+    rec_method = acq.sidecar.get("ReconstructionMethod", "")
+    if rec_method:
+        label = re.sub(r"[^a-zA-Z0-9]", "", rec_method)
+        if label:
+            return label
 
     rec_patterns = [
         r"rec[_-]?(\w+)",
         r"(moco|nomoco)",
         r"(nd|filtered)",
+        r"(suvbw|suvlbm|suvbsa|suvr)",  # PET-specific SUV normalizations
+        r"(cbf|cbv)",  # Perfusion-specific
     ]
 
     for pattern in rec_patterns:
@@ -281,6 +348,143 @@ def extract_reconstruction_entity(acq: Acquisition) -> Optional[str]:
                 return label
 
     return None
+
+
+def extract_tracer_entity(acq: Acquisition) -> Optional[str]:
+    """
+    Extract tracer entity for PET data.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to extract tracer from
+
+    Returns
+    -------
+    str or None
+        Tracer label or None
+    """
+    # Only relevant for PET data
+    if acq.datatype != "pet":
+        return None
+
+    # Check sidecar for TracerName or Radiopharmaceutical
+    tracer_name = acq.sidecar.get("TracerName", "")
+    if tracer_name:
+        # Clean to alphanumeric BIDS label format
+        label = re.sub(r"[^a-zA-Z0-9]", "", tracer_name)
+        if label:
+            return label
+
+    radiopharm = acq.sidecar.get("Radiopharmaceutical", "")
+    if radiopharm:
+        label = re.sub(r"[^a-zA-Z0-9]", "", radiopharm)
+        if label:
+            return label
+
+    # Try to extract from series description
+    desc = acq.series_description.lower()
+    proto = acq.protocol_name.lower()
+
+    # Common PET tracer patterns
+    tracer_patterns = [
+        r"(18f[_-]?fdg|fdg)",
+        r"(11c[_-]?\w+)",
+        r"(15o[_-]?\w+)",
+        r"(13n[_-]?\w+)",
+        r"trc[_-]?(\w+)",
+    ]
+
+    for pattern in tracer_patterns:
+        match = re.search(pattern, desc) or re.search(pattern, proto)
+        if match:
+            label = match.group(1) if match.lastindex else match.group(0)
+            label = re.sub(r"[^a-zA-Z0-9]", "", label)
+            if label:
+                return label
+
+    return None
+
+
+def extract_processing_entity(acq: Acquisition) -> Optional[str]:
+    """
+    Extract processing entity (proc-) for MEG data.
+
+    Parameters
+    ----------
+    acq : Acquisition
+        Acquisition to extract processing from
+
+    Returns
+    -------
+    str or None
+        Processing label or None
+    """
+    # Primarily for MEG data
+    if acq.datatype != "meg":
+        return None
+
+    desc = acq.series_description.lower()
+    proto = acq.protocol_name.lower()
+
+    proc_patterns = [
+        r"proc[_-]?(\w+)",
+        r"(sss|tsss|maxfilter)",  # MEG-specific processing
+        r"(raw|filtered|clean)",
+    ]
+
+    for pattern in proc_patterns:
+        match = re.search(pattern, desc) or re.search(pattern, proto)
+        if match:
+            label = match.group(1) if match.lastindex else match.group(0)
+            label = re.sub(r"[^a-zA-Z0-9]", "", label)
+            if label:
+                return label
+
+    return None
+
+
+def _check_megre_has_both_parts(
+    acquisitions: list[Acquisition], echo_num: Optional[str]
+) -> bool:
+    """
+    Check if MEGRE acquisitions have both magnitude and phase for a given echo.
+
+    The part entity (part-mag, part-phase) should only be added when BOTH
+    magnitude AND phase data exist for the same echo number.
+
+    Parameters
+    ----------
+    acquisitions : list[Acquisition]
+        List of all acquisitions
+    echo_num : str or None
+        Echo number to check
+
+    Returns
+    -------
+    bool
+        True if both mag and phase exist for this echo
+    """
+    has_mag = False
+    has_phase = False
+
+    for acq in acquisitions:
+        if acq.exclude or acq.suffix != "MEGRE":
+            continue
+
+        # Check if this acquisition matches the echo number
+        acq_echo = extract_echo_entity(acq)
+        if acq_echo != echo_num:
+            continue
+
+        # Check what part this acquisition is
+        part = extract_part_entity(acq)
+        if part == "mag":
+            has_mag = True
+        elif part == "phase":
+            has_phase = True
+
+    return has_mag and has_phase
 
 
 def extract_entity_labels(acquisitions: list[Acquisition]) -> list[Acquisition]:
@@ -339,13 +543,56 @@ def extract_entity_labels(acquisitions: list[Acquisition]) -> list[Acquisition]:
             if echo:
                 entities["echo"] = echo
 
-        part = extract_part_entity(acq)
-        if part:
-            entities["part"] = part
+        # Part entity - only add when necessary to distinguish mag from phase
+        # For fieldmaps (magnitude1/2, phase1/2), part is NOT used - the suffix itself indicates mag/phase
+        # For MEGRE/T2starw, part is used when both mag and phase exist
+        fmap_suffixes = {"magnitude1", "magnitude2", "phase1", "phase2", "phasediff", "fieldmap"}
+        if acq.suffix in fmap_suffixes:
+            # Fieldmap suffixes already indicate mag/phase, don't add part entity
+            pass
+        elif acq.suffix == "MEGRE":
+            echo_num = entities.get("echo") or extract_echo_entity(acq)
+            if _check_megre_has_both_parts(acquisitions, echo_num):
+                part = extract_part_entity(acq)
+                if part:
+                    entities["part"] = part
+        else:
+            # For other datatypes, only add part-phase (phase always needs marking)
+            # Magnitude is typically the default and doesn't need explicit marking
+            part = extract_part_entity(acq)
+            if part == "phase":
+                entities["part"] = part
 
-        rec = extract_reconstruction_entity(acq)
-        if rec:
-            entities["reconstruction"] = rec
+        # Coil entity for multi-coil (uncombined) data
+        coil = extract_coil_entity(acq)
+        if coil:
+            entities["coil"] = coil
+            # If we have a coil entity, also add rec-uncombined to differentiate
+            # from scanner-combined data (unless rec is already set)
+            if "reconstruction" not in entities:
+                entities["reconstruction"] = "uncombined"
+
+        # Reconstruction entity (if not already set by coil logic)
+        if "reconstruction" not in entities:
+            rec = extract_reconstruction_entity(acq)
+            if rec:
+                entities["reconstruction"] = rec
+
+        # PET-specific: tracer entity
+        if acq.datatype == "pet":
+            tracer = extract_tracer_entity(acq)
+            if tracer:
+                entities["tracer"] = tracer
+
+        # MEG-specific: task is required, processing is optional
+        if acq.datatype == "meg":
+            if "task" not in entities:
+                task = extract_task_entity(acq)
+                if task:
+                    entities["task"] = task
+            proc = extract_processing_entity(acq)
+            if proc:
+                entities["processing"] = proc
 
         acq.entities = entities
 

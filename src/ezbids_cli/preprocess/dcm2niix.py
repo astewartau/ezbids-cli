@@ -88,6 +88,7 @@ def run_dcm2niix(
         "-o", str(output_dir),            # Output directory
         "-d", "9",                         # Search depth
         "-ba", "n",                        # Don't anonymize
+        "-m", "o",                         # Don't merge different coils/echoes/etc
     ]
 
     if verbose:
@@ -223,6 +224,7 @@ def preprocess_input(
             return input_dir, False
 
         nifti_dir = work_dir / "nifti"
+        # -m o flag prevents dcm2niix from incorrectly stacking multi-coil data
         result = run_dcm2niix(input_dir, nifti_dir, verbose=verbose)
 
         if result["success"]:

@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 authors = [
     { name = "ezBIDS Team" }
 ]
-keywords = ["bids", "neuroimaging", "mri", "dicom", "nifti", "converter"]
+keywords = ["bids", "neuroimaging", "mri", "pet", "meg", "asl", "dicom", "nifti", "converter"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -47,6 +47,14 @@ dev = [
     "pytest-cov>=4.0",
     "mypy>=1.0",
     "ruff>=0.1",
+]
+meg = [
+    "mne>=1.6",
+    "mne-bids>=0.14",
+]
+all = [
+    "mne>=1.6",
+    "mne-bids>=0.14",
 ]
 
 [project.scripts]
